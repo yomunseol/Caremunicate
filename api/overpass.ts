@@ -19,7 +19,11 @@
 
 export const config = { runtime: 'nodejs' };
 
-const OVERPASS_URLS = ['https://overpass-api.de/api/interpreter', 'https://overpass.private.coffee/api/interpreter'];
+const OVERPASS_URLS = [
+  'https://overpass-api.de/api/interpreter',
+  'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
+  'https://overpass.private.coffee/api/interpreter',
+];
 const DEFAULT_RADIUS_M = 10_000;
 const MIN_RADIUS_M = 1_000;
 const MAX_RADIUS_M = 50_000;
@@ -106,7 +110,7 @@ out center qt 24;`;
         signal: controller.signal,
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded',
-          'User-Agent': 'Caremunicate/1.0 (healthcare platform)',
+          'User-Agent': 'Caremunicate/1.0 (+https://caremunicate.online)',
           Accept: 'application/json',
         },
       });
@@ -123,6 +127,10 @@ out center qt 24;`;
         throw new Error(`Overpass API error: ${status}`);
       }
 
+      const contentType = response.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        throw new Error(`Overpass returned non-JSON (${contentType})`);
+      }
       const data = (await response.json()) as { elements?: OverpassElement[] };
       const results: NearbyResult[] = [];
 
