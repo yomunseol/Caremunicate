@@ -17,12 +17,9 @@
 //   -> 503 { error: 'Failed to fetch map data', detail }
 // ---------------------------------------------------------------------------
 
-export const config = { runtime: 'nodejs', maxDuration: 60 };
+export const config = { runtime: 'nodejs' };
 
-const OVERPASS_URLS = [
-  'https://overpass.kumi.systems/api/interpreter',
-  'https://overpass-api.de/api/interpreter',
-];
+const OVERPASS_URLS = ['https://overpass-api.de/api/interpreter', 'https://overpass.private.coffee/api/interpreter'];
 const DEFAULT_RADIUS_M = 10_000;
 const MIN_RADIUS_M = 1_000;
 const MAX_RADIUS_M = 50_000;
