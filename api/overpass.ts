@@ -1,34 +1,28 @@
 // ---------------------------------------------------------------------------
-// /api/overpass — fast "nearby hospitals" with `out center qt 24`.
+// /api/overpass — fast "nearby hospitals, clinics & pharmacies".
 //
-// The radius is dynamic (1km–50km, clamped) and the server stops after 24
-// results via qt, so the payload stays small while still allowing Load More.
-//
-// Reliability:
-//   - `maxDuration` is raised so the platform does not kill the function before
-//     the upstream budget is spent.
-//   - Each attempt aborts after 7s; a 429/5xx/timeout rolls to the fallback
-//     endpoint. Two attempts stay under the client's 16s ceiling.
+// Uses Komoot's free keyless Photon OSM API (https://photon.komoot.io/api/),
+// queried in parallel for hospital / clinic / pharmacy. Photon is
+// location-biased rather than radius-scoped, so results are filtered by
+// Haversine distance (radius clamped 1km–50km), deduplicated, sorted by
+// distance ascending, and capped at 24.
 //
 //   GET /api/overpass?lat=<n>&lon=<n>&radius=<metres>
 //   -> 200 { results: [{ id, name, lat, lon, type }] } (max 24)
 //   -> 400 { error: 'Missing coordinates' }
-//   -> 408 { error: 'Search timed out' }
 //   -> 503 { error: 'Failed to fetch map data', detail }
 // ---------------------------------------------------------------------------
 
 export const config = { runtime: 'nodejs' };
 
-const OVERPASS_URLS = [
-  'https://overpass-api.de/api/interpreter',
-  'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
-  'https://overpass.private.coffee/api/interpreter',
-];
+const PHOTON_URL = 'https://photon.komoot.io/api/';
+const CATEGORIES = ['hospital', 'clinic', 'pharmacy'] as const;
 const DEFAULT_RADIUS_M = 10_000;
 const MIN_RADIUS_M = 1_000;
 const MAX_RADIUS_M = 50_000;
 const TIMEOUT_MS = 7_000;
-const AMENITY_REGEX = 'hospital|clinic|pharmacy';
+const LIMIT_PER_CATEGORY = 10;
+const MAX_RESULTS = 24;
 
 type ProxyRequest = {
   method?: string;
@@ -40,12 +34,9 @@ type ProxyResponse = {
   json: (body: unknown) => void;
 };
 
-type OverpassElement = {
-  id?: number;
-  lat?: number;
-  lon?: number;
-  center?: { lat: number; lon: number };
-  tags?: Record<string, string>;
+type PhotonFeature = {
+  geometry?: { coordinates?: number[] };
+  properties?: { osm_id?: number; name?: string; osm_value?: string };
 };
 
 type NearbyResult = {
@@ -59,6 +50,67 @@ type NearbyResult = {
 const asString = (value: unknown): string => {
   if (Array.isArray(value)) return String(value[0] ?? '');
   return typeof value === 'string' ? value : '';
+};
+
+const haversineMetres = (lat1: number, lon1: number, lat2: number, lon2: number): number => {
+  const toRadians = (degrees: number): number => (degrees * Math.PI) / 180;
+  const earthRadiusM = 6_371_000;
+  const dLat = toRadians(lat2 - lat1);
+  const dLon = toRadians(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRadians(lat1)) * Math.cos(toRadians(lat2)) * Math.sin(dLon / 2) ** 2;
+  return 2 * earthRadiusM * Math.asin(Math.sqrt(a));
+};
+
+const fetchCategory = async (category: string, lat: number, lon: number): Promise<NearbyResult[]> => {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), TIMEOUT_MS);
+
+  try {
+    const params = new URLSearchParams({
+      q: category,
+      lat: String(lat),
+      lon: String(lon),
+      limit: String(LIMIT_PER_CATEGORY),
+    });
+    const response = await fetch(`${PHOTON_URL}?${params}`, {
+      signal: controller.signal,
+      headers: {
+        'User-Agent': 'Caremunicate/1.0 (+https://caremunicate.online)',
+        Accept: 'application/json',
+      },
+    });
+
+    if (!response.ok) {
+      throw new Error(`Photon API error: ${response.status}`);
+    }
+
+    const contentType = response.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      throw new Error(`Photon returned non-JSON (${contentType})`);
+    }
+
+    const data = (await response.json()) as { features?: PhotonFeature[] };
+    const results: NearbyResult[] = [];
+
+    for (const feature of data.features ?? []) {
+      const placeLat = Number(feature.geometry?.coordinates?.[1]);
+      const placeLon = Number(feature.geometry?.coordinates?.[0]);
+      if (!Number.isFinite(placeLat) || !Number.isFinite(placeLon)) continue;
+      results.push({
+        id: feature.properties?.osm_id ?? null,
+        name: feature.properties?.name || 'Unknown Facility',
+        lat: placeLat,
+        lon: placeLon,
+        type: feature.properties?.osm_value || category,
+      });
+    }
+
+    return results;
+  } finally {
+    clearTimeout(timeoutId);
+  }
 };
 
 export default async function handler(req: ProxyRequest, res: ProxyResponse): Promise<void> {
@@ -85,88 +137,45 @@ export default async function handler(req: ProxyRequest, res: ProxyResponse): Pr
   const radius = Math.max(MIN_RADIUS_M, Math.min(MAX_RADIUS_M, rawRadius));
 
   // Diagnostic: confirms the exact lat/lon + metre radius received from the UI.
-  console.log('Overpass request:', { lat, lon, radius });
+  console.log('Photon request:', { lat, lon, radius });
 
-  const query = `
-[out:json][timeout:10];
-(
-  node["amenity"~"${AMENITY_REGEX}"](around:${radius},${lat},${lon});
-  way["amenity"~"${AMENITY_REGEX}"](around:${radius},${lat},${lon});
-);
-out center qt 24;`;
-
-  let lastError: unknown = null;
-
-  for (const url of OVERPASS_URLS) {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), TIMEOUT_MS);
-    const isLast = url === OVERPASS_URLS[OVERPASS_URLS.length - 1];
-
-    try {
-      console.log('Using Overpass endpoint:', url);
-      const response = await fetch(url, {
-        method: 'POST',
-        body: new URLSearchParams({ data: query }),
-        signal: controller.signal,
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-          'User-Agent': 'Caremunicate/1.0 (+https://caremunicate.online)',
-          Accept: 'application/json',
-        },
-      });
-      clearTimeout(timeoutId);
-
-      if (!response.ok) {
-        const status = response.status;
-        // Out of capacity / temporary upstream failure → try the fallback.
-        if ((status === 429 || status >= 500) && !isLast) {
-          console.warn('Overpass primary failed; trying fallback:', status);
-          lastError = new Error(`Overpass API error: ${status}`);
-          continue;
-        }
-        throw new Error(`Overpass API error: ${status}`);
+  const settled = await Promise.all(
+    CATEGORIES.map(async (category) => {
+      try {
+        return { results: await fetchCategory(category, lat, lon) };
+      } catch (error) {
+        console.warn(`Photon ${category} query failed:`, error);
+        return { results: null, error };
       }
+    })
+  );
 
-      const contentType = response.headers.get('content-type') || '';
-      if (!contentType.includes('application/json')) {
-        throw new Error(`Overpass returned non-JSON (${contentType})`);
-      }
-      const data = (await response.json()) as { elements?: OverpassElement[] };
-      const results: NearbyResult[] = [];
+  const failures = settled.filter((outcome) => outcome.results === null);
+  if (failures.length === settled.length) {
+    const lastError = failures[failures.length - 1]?.error;
+    console.error('Photon API error:', lastError);
+    res.status(503).json({
+      error: 'Failed to fetch map data',
+      detail: lastError instanceof Error ? lastError.message : String(lastError ?? 'unknown'),
+    });
+    return;
+  }
 
-      for (const element of (data.elements ?? []).slice(0, 24)) {
-        const placeLat = Number(element.center?.lat ?? element.lat);
-        const placeLon = Number(element.center?.lon ?? element.lon);
-        if (!Number.isFinite(placeLat) || !Number.isFinite(placeLon)) continue;
-        const tags = element.tags ?? {};
-        results.push({
-          id: element.id ?? null,
-          name: tags.name || tags['name:en'] || 'Unknown Facility',
-          lat: placeLat,
-          lon: placeLon,
-          type: tags.amenity || 'medical',
-        });
-      }
+  const seen = new Set<string>();
+  const collected: { result: NearbyResult; distance: number }[] = [];
 
-      res.status(200).json({ results });
-      return;
-    } catch (error) {
-      clearTimeout(timeoutId);
-      lastError = error;
-      if (!isLast) {
-        console.warn('Overpass request failed; trying fallback:', error);
-        continue;
-      }
-      if ((error as Error)?.name === 'AbortError') {
-        res.status(408).json({ error: 'Search timed out' });
-        return;
-      }
-      console.error('Overpass API error:', error);
-      res.status(503).json({
-        error: 'Failed to fetch map data',
-        detail: lastError instanceof Error ? lastError.message : String(lastError ?? error),
-      });
-      return;
+  for (const outcome of settled) {
+    for (const result of outcome.results ?? []) {
+      const key = result.id !== null ? `id:${result.id}` : `pos:${result.lat},${result.lon}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const distance = haversineMetres(lat, lon, result.lat, result.lon);
+      if (distance > radius) continue;
+      collected.push({ result, distance });
     }
   }
+
+  collected.sort((a, b) => a.distance - b.distance);
+  const results = collected.slice(0, MAX_RESULTS).map((entry) => entry.result);
+  res.status(200).json({ results });
 }
