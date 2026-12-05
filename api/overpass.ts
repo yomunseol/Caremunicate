@@ -8,7 +8,7 @@
 // distance ascending, and capped at 24.
 //
 //   GET /api/overpass?lat=<n>&lon=<n>&radius=<metres>
-//   -> 200 { results: [{ id, name, lat, lon, type }] } (max 24)
+//   -> 200 { results: [{ id, name, lat, lon, type, address }] } (max 24)
 //   -> 400 { error: 'Missing coordinates' }
 //   -> 503 { error: 'Failed to fetch map data', detail }
 // ---------------------------------------------------------------------------
@@ -36,7 +36,18 @@ type ProxyResponse = {
 
 type PhotonFeature = {
   geometry?: { coordinates?: number[] };
-  properties?: { osm_id?: number; name?: string; osm_value?: string };
+  properties?: {
+    osm_id?: number;
+    name?: string;
+    osm_value?: string;
+    country?: string;
+    state?: string;
+    city?: string;
+    district?: string;
+    suburb?: string;
+    street?: string;
+    housenumber?: string;
+  };
 };
 
 type NearbyResult = {
@@ -45,6 +56,7 @@ type NearbyResult = {
   lat: number;
   lon: number;
   type: string;
+  address: string;
 };
 
 const asString = (value: unknown): string => {
@@ -98,12 +110,15 @@ const fetchCategory = async (category: string, lat: number, lon: number): Promis
       const placeLat = Number(feature.geometry?.coordinates?.[1]);
       const placeLon = Number(feature.geometry?.coordinates?.[0]);
       if (!Number.isFinite(placeLat) || !Number.isFinite(placeLon)) continue;
+      const p = feature.properties || {};
+      const address = [p.country, p.state || p.city, p.district || p.suburb, p.street, p.housenumber].filter(Boolean).join(' ');
       results.push({
         id: feature.properties?.osm_id ?? null,
         name: feature.properties?.name || 'Unknown Facility',
         lat: placeLat,
         lon: placeLon,
         type: feature.properties?.osm_value || category,
+        address,
       });
     }
 
